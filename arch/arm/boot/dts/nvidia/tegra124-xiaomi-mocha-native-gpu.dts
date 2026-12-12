@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: GPL-2.0
+#include "tegra124-xiaomi-mocha-native.dts"
+
+/ {
+    chosen {
+        bootargs = "console=tty0 loglevel=7 clk_ignore_unused pd_ignore_unused fw_devlink.sync_state=timeout rdinit=/init drm.debug=0x6 log_buf_len=4M consoleblank=0 mocha.native=3";
+    };
+
+    gpu@57000000 {
+        status = "okay";
+    };
+};

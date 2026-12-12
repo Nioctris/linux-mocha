@@ -5,7 +5,12 @@
  * Copyright (C) 2016-2019 GRATE-DRIVER project
  */
 
+#include <linux/gfp.h>
 #include <linux/iommu.h>
+#include <linux/io.h>
+#include <linux/mm.h>
+#include <linux/sizes.h>
+#include <asm/cacheflush.h>
 #include <linux/iova.h>
 #include <linux/kernel.h>
 #include <linux/platform_device.h>
@@ -125,6 +130,50 @@ int tegra_vde_iommu_init(struct tegra_vde *vde)
 
 	vde->iova_resv_last_page = iova;
 
+	if (vde->iram_sram) {
+		unsigned long pages;
+		phys_addr_t phys;
+		unsigned int i;
+
+		/*
+		 * Research 0008: the T124 VDE addresses its list structures
+		 * through a 256 KiB window based at IOVA 0 (the E34/E5E
+		 * commands encode only low offsets).  Back the window with
+		 * DRAM and move the IRAM tables there.
+		 */
+		iova = reserve_iova(&vde->iova, 0, SZ_256K >> shift);
+		if (iova) {
+			vde->iova_resv_lists = iova;
+			pages = __get_free_pages(GFP_KERNEL | __GFP_ZERO,
+						 get_order(SZ_256K));
+			if (pages) {
+				phys = virt_to_phys((void *)pages);
+				for (i = 0; i < SZ_256K / PAGE_SIZE; i++)
+					flush_dcache_page(virt_to_page(
+						(void *)(pages + i * PAGE_SIZE)));
+				err = iommu_map(vde->domain, 0, phys, SZ_256K,
+						IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
+				if (!err) {
+					vde->iram_dram = (void *)pages;
+					vde->iram_dram_phys = phys;
+					vde->iram = vde->iram_dram;
+					vde->iram_lists_addr = 0;
+					vde->iram_dram_dma = dma_map_single(dev,
+						(void *)pages, SZ_256K, DMA_TO_DEVICE);
+					if (dma_mapping_error(dev, vde->iram_dram_dma)) {
+						dev_warn(dev, "research: list window dma_map failed\n");
+						vde->iram_dram_dma = DMA_MAPPING_ERROR;
+					}
+					dev_info(dev, "research: DRAM list window at IOVA 0, phys %pa\n",
+						 &phys);
+				} else {
+					dev_warn(dev, "research: window map failed (%d)\n", err);
+					free_pages(pages, get_order(SZ_256K));
+				}
+			}
+		}
+	}
+
 	return 0;
 
 unreserve_iova:
@@ -145,6 +194,18 @@ put_group:
 void tegra_vde_iommu_deinit(struct tegra_vde *vde)
 {
 	if (vde->domain) {
+		if (vde->iram_dram) {
+			if (vde->iram_dram_dma != DMA_MAPPING_ERROR)
+				dma_unmap_single(vde->dev, vde->iram_dram_dma,
+						 SZ_256K, DMA_TO_DEVICE);
+			iommu_unmap(vde->domain, 0, SZ_256K);
+			free_pages((unsigned long)phys_to_virt(vde->iram_dram_phys),
+				   get_order(SZ_256K));
+			vde->iram_dram = NULL;
+			vde->iram = NULL;
+		}
+		if (vde->iova_resv_lists)
+			__free_iova(&vde->iova, vde->iova_resv_lists);
 		__free_iova(&vde->iova, vde->iova_resv_last_page);
 		__free_iova(&vde->iova, vde->iova_resv_static_addresses);
 		iommu_detach_group(vde->domain, vde->group);

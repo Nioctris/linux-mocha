@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * First mainline boot on the dev unit via vendor fastboot (track A).
+ * Keeps the bootloader's framebuffer alive, avoids touching display,
+ * charger and Palmas external control. See docs/phase1.md.
+ */
+#include "tegra124-xiaomi-mocha.dts"
+#include "tegra124-xiaomi-mocha-emc-ram1.dtsi"
+
+/ {
+	memory@80000000 {
+		/* mem=2006M@2048M as passed by the vendor bootloader */
+		reg = <0 0x80000000 0 0x7d600000>;
+	};
+
+	firmware {
+		/* vendor secure OS, owns the CPU reset vector */
+		tlk {
+			compatible = "nvidia,tlk";
+		};
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		ramoops@fd500000 {
+			compatible = "ramoops";
+			reg = <0 0xfd500000 0 0x100000>;
+			record-size = <0x20000>;
+			console-size = <0x40000>;
+			pmsg-size = <0x20000>;
+		};
+
+		/* tegra_fbmem=25296896@0xad012000 from the vendor cmdline */
+		fb_vendor: framebuffer@ad012000 {
+			reg = <0 0xad012000 0 0x1820000>;
+			no-map;
+		};
+	};
+
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		/delete-property/ stdout-path;
+		bootargs = "console=tty0 loglevel=7 clk_ignore_unused pd_ignore_unused fw_devlink.sync_state=timeout rdinit=/init";
+
+		framebuffer@ad012000 {
+			compatible = "simple-framebuffer";
+			memory-region = <&fb_vendor>;
+			width = <1536>;
+			height = <2048>;
+			stride = <6144>;
+			format = "x8r8g8b8";
+			/*
+			 * Panel stays powered from the bootloader; with DSI and panel
+			 * disabled nothing else claims these, and the regulator core
+			 * switched them off 30 s after boot (board reset).
+			 */
+			avdd-lcd-supply = <&avdd_lcd>;
+			avdd-dsi-csi-supply = <&avdd_dsi_csi>;
+			vddio-lcd-supply = <&vdd_lcd_io>;
+			vddio-bl-supply = <&vddio_1v8_bl>;
+			vsp-supply = <&vsp_5v5_lcd>;
+			vsn-supply = <&vsn_5v5_lcd>;
+		};
+	};
+
+	host1x@50000000 {
+		dc@54200000 {
+			status = "disabled";
+		};
+
+		dc@54240000 {
+			status = "disabled";
+		};
+
+		dsi@54300000 {
+			status = "disabled";
+		};
+
+		dsi@54400000 {
+			status = "disabled";
+		};
+	};
+};
+
+/* Rule 6: charger stays untouched until stock values are compared */
+&bq24192 {
+	status = "disabled";
+};
+
+/* Fuel gauge (read-only): do not wait for the disabled charger */
+&gen2_i2c {
+	fuel-gauge@55 {
+		/delete-property/ power-supplies;
+	};
+};
+
+/*
+ * USB device mode without the charger: upstream takes VBUS detection and
+ * vbus-supply from bq24192, which is disabled here. Palmas VID detects VBUS too.
+ */
+&usb1 {
+	dr_mode = "peripheral";
+	/delete-property/ usb-role-switch;
+	/delete-property/ vbus-supply;
+	extcon = <&palmas_extcon>, <&palmas_extcon>;
+	/* VBUS reaches only the Palmas comparator, not the UTMI sensor */
+	nvidia,vbus-session-override;
+};
+
+/*
+ * vdd_rtc (LDO8): stock kernel runs it at a plain 0.95 V without tracking.
+ * Upstream enables LDO8 tracking; the regulator then reads 0.675 V and the board
+ * resets right when "vdd_rtc: Bringing 675000uV into 950000" is applied.
+ */
+&palmas {
+	pmic {
+		regulators {
+			ldo8 {
+				/delete-property/ ti,enable-ldo8-tracking;
+			};
+		};
+	};
+};
+
+/* Palmas external control (roof-floor) blanked the panel on Moze's unit */
+&vdd_cpu {
+	/delete-property/ ti,roof-floor;
+};
+
+&vdd_core {
+	/delete-property/ ti,roof-floor;
+};
+
+&avdd_pll {
+	/delete-property/ ti,roof-floor;
+};
+
+/* microSD: tuning fails at SDR104 (-110), same as the June attempt's "sd-safe" */
+&sdmmc3 {
+	/delete-property/ sd-uhs-sdr104;
+	/delete-property/ mmc-ddr-1_8v;
+};
+
+/* Touch: no response at 0x20 on the tested board; keep upstream Atmel @4a. */

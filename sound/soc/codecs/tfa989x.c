@@ -397,6 +397,13 @@ static int tfa989x_i2c_probe(struct i2c_client *i2c)
 		dev_err(dev, "failed to enable DSP bypass: %d\n", ret);
 		return ret;
 	}
+	/* Enumeration trial: leave the output stage explicitly off. */
+	ret = regmap_update_bits(regmap, TFA989X_SYS_CTRL,
+				BIT(TFA989X_SYS_CTRL_AMPE) |
+				BIT(TFA989X_SYS_CTRL_PWDN),
+				BIT(TFA989X_SYS_CTRL_PWDN));
+	if (ret)
+		return ret;
 	regcache_cache_bypass(regmap, false);
 
 	return devm_snd_soc_register_component(dev, &tfa989x_component,

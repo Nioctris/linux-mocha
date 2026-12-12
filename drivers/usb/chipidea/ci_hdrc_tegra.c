@@ -4,6 +4,7 @@
  */
 
 #include <linux/clk.h>
+#include <linux/extcon.h>
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -23,6 +24,10 @@
 
 #include "ci.h"
 
+#define USB_PHY_VBUS_SENSORS		0x404
+#define   B_SESS_VLD_SW_VALUE		BIT(12)
+#define   B_SESS_VLD_SW_EN		BIT(11)
+
 struct tegra_usb {
 	struct ci_hdrc_platform_data data;
 	struct platform_device *dev;
@@ -32,6 +37,7 @@ struct tegra_usb {
 	struct clk *clk;
 
 	bool needs_double_reset;
+	bool vbus_session_override;
 };
 
 struct tegra_usb_soc_info {
@@ -150,6 +156,31 @@ static int tegra_usb_reset_controller(struct device *dev)
 	return 0;
 }
 
+static void tegra_usb_set_b_session(struct ci_hdrc *ci, bool valid)
+{
+	u32 val;
+
+	val = readl(ci->hw_bank.abs + USB_PHY_VBUS_SENSORS);
+	val |= B_SESS_VLD_SW_EN;
+	if (valid)
+		val |= B_SESS_VLD_SW_VALUE;
+	else
+		val &= ~B_SESS_VLD_SW_VALUE;
+	writel(val, ci->hw_bank.abs + USB_PHY_VBUS_SENSORS);
+}
+
+static bool tegra_usb_vbus_present(struct ci_hdrc *ci)
+{
+	struct extcon_dev *edev = ci->platdata->vbus_extcon.edev;
+
+	if (ci->vbus_active)
+		return true;
+	if (IS_ERR_OR_NULL(edev))
+		return false;
+
+	return extcon_get_state(edev, EXTCON_USB) > 0;
+}
+
 static int tegra_usb_notify_event(struct ci_hdrc *ci, unsigned int event)
 {
 	struct tegra_usb *usb = dev_get_drvdata(ci->dev->parent);
@@ -163,6 +194,13 @@ static int tegra_usb_notify_event(struct ci_hdrc *ci, unsigned int event)
 			ehci_writel(ehci, usb->soc->txfifothresh << 16,
 				    &ehci->regs->txfill_tuning);
 		}
+		if (usb->vbus_session_override)
+			tegra_usb_set_b_session(ci, tegra_usb_vbus_present(ci));
+		break;
+
+	case CI_HDRC_CONTROLLER_VBUS_EVENT:
+		if (usb->vbus_session_override)
+			tegra_usb_set_b_session(ci, ci->vbus_active);
 		break;
 	}
 
@@ -313,6 +351,10 @@ static int tegra_usb_probe(struct platform_device *pdev)
 
 	if (device_property_present(&pdev->dev, "nvidia,needs-double-reset"))
 		usb->needs_double_reset = true;
+
+	if (device_property_present(&pdev->dev,
+				    "nvidia,vbus-session-override"))
+		usb->vbus_session_override = true;
 
 	err = tegra_usb_reset_controller(&pdev->dev);
 	if (err) {

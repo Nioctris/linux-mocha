@@ -445,6 +445,90 @@ static int tegra_machine_register_codec(struct device *dev, const char *name)
 	return 0;
 }
 
+static const struct snd_soc_pcm_stream mocha_speaker_params = {
+	.formats = SNDRV_PCM_FMTBIT_S16_LE,
+	.rate_min = 48000,
+	.rate_max = 48000,
+	.channels_min = 2,
+	.channels_max = 2,
+};
+
+static const struct snd_soc_dapm_widget mocha_speaker_widgets[] = {
+	SND_SOC_DAPM_SPK("Speaker Left", NULL),
+	SND_SOC_DAPM_SPK("Speaker Right", NULL),
+};
+
+static const struct snd_kcontrol_new mocha_speaker_controls[] = {
+	SOC_DAPM_PIN_SWITCH("Speaker Left"),
+	SOC_DAPM_PIN_SWITCH("Speaker Right"),
+};
+
+static int mocha_speakers_late_probe(struct snd_soc_card *card)
+{
+	struct snd_soc_dapm_context *dapm = snd_soc_card_to_dapm(card);
+	int ret;
+
+	ret = snd_soc_add_card_controls(card, mocha_speaker_controls,
+				       ARRAY_SIZE(mocha_speaker_controls));
+	if (ret)
+		return ret;
+	snd_soc_dapm_disable_pin(dapm, "Speaker Left");
+	snd_soc_dapm_disable_pin(dapm, "Speaker Right");
+	return snd_soc_dapm_sync(dapm);
+}
+
+static int mocha_speaker_link(struct device *dev, struct snd_soc_card *card,
+			      struct device_node *codec)
+{
+	struct snd_soc_dai_link *links;
+	struct snd_soc_dai_link_component *components;
+	struct snd_soc_dapm_widget *widgets;
+	int i, ret;
+
+	links = devm_kcalloc(dev, 2, sizeof(*links), GFP_KERNEL);
+	components = devm_kcalloc(dev, 3, sizeof(*components), GFP_KERNEL);
+	if (!links || !components)
+		return -ENOMEM;
+	widgets = devm_kcalloc(dev, card->num_dapm_widgets + 2,
+			       sizeof(*widgets), GFP_KERNEL);
+	if (!widgets)
+		return -ENOMEM;
+	memcpy(widgets, card->dapm_widgets,
+	       card->num_dapm_widgets * sizeof(*widgets));
+	memcpy(widgets + card->num_dapm_widgets, mocha_speaker_widgets,
+	       sizeof(mocha_speaker_widgets));
+	card->dapm_widgets = widgets;
+	card->num_dapm_widgets += 2;
+	links[0] = card->dai_link[0];
+	components[0].of_node = codec;
+	components[0].dai_name = "rt5670-aif2";
+	for (i = 0; i < 2; i++) {
+		components[i + 1].of_node = of_parse_phandle(dev->of_node,
+						"mocha,speaker-codecs", i);
+		if (!components[i + 1].of_node)
+			return -EINVAL;
+		ret = devm_add_action_or_reset(dev, tegra_machine_node_release,
+					      components[i + 1].of_node);
+		if (ret)
+			return ret;
+		components[i + 1].dai_name = "tfa989x-hifi";
+	}
+	links[1].name = "RT5671 AIF2 speakers";
+	links[1].stream_name = "Speaker bridge";
+	links[1].cpus = &components[0];
+	links[1].num_cpus = 1;
+	links[1].codecs = &components[1];
+	links[1].num_codecs = 2;
+	links[1].c2c_params = &mocha_speaker_params;
+	links[1].num_c2c_params = 1;
+	links[1].dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
+			   SND_SOC_DAIFMT_CBC_CFC;
+	card->dai_link = links;
+	card->num_links = 2;
+	card->late_probe = mocha_speakers_late_probe;
+	return 0;
+}
+
 int tegra_asoc_machine_probe(struct platform_device *pdev)
 {
 	struct device_node *np_codec, *np_i2s, *np_ac97;
@@ -537,6 +621,11 @@ int tegra_asoc_machine_probe(struct platform_device *pdev)
 		card->dai_link->cpus->of_node = np_i2s;
 		card->dai_link->codecs->of_node = np_codec;
 		card->dai_link->platforms->of_node = np_i2s;
+		if (of_property_present(dev->of_node, "mocha,speaker-codecs")) {
+			err = mocha_speaker_link(dev, card, np_codec);
+			if (err)
+				return err;
+		}
 	}
 
 	if (asoc->add_common_controls) {
@@ -940,6 +1029,48 @@ static const struct tegra_asoc_data tegra_rt5640_data = {
 	.add_hp_jack = true,
 };
 
+/* RT5670 / RT5671 machine */
+
+SND_SOC_DAILINK_DEFS(rt5670_aif1,
+	DAILINK_COMP_ARRAY(COMP_EMPTY()),
+	DAILINK_COMP_ARRAY(COMP_CODEC(NULL, "rt5670-aif1")),
+	DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
+static struct snd_soc_dai_link tegra_rt5670_dai = {
+	.name = "RT5670",
+	.stream_name = "RT5670 PCM",
+	.init = tegra_asoc_machine_init,
+	.dai_fmt = SND_SOC_DAIFMT_I2S |
+		   SND_SOC_DAIFMT_NB_NF |
+		   SND_SOC_DAIFMT_CBC_CFC,
+	SND_SOC_DAILINK_REG(rt5670_aif1),
+};
+
+static const struct snd_soc_dapm_widget tegra_rt5670_widgets[] = {
+	SND_SOC_DAPM_HP("Headphones", NULL),
+};
+
+static const struct snd_kcontrol_new tegra_rt5670_controls[] = {
+	SOC_DAPM_PIN_SWITCH("Headphones"),
+};
+
+static struct snd_soc_card snd_soc_tegra_rt5670 = {
+	.components = "codec:rt5670",
+	.dapm_widgets = tegra_rt5670_widgets,
+	.num_dapm_widgets = ARRAY_SIZE(tegra_rt5670_widgets),
+	.controls = tegra_rt5670_controls,
+	.num_controls = ARRAY_SIZE(tegra_rt5670_controls),
+	.dai_link = &tegra_rt5670_dai,
+	.num_links = 1,
+	.fully_routed = true,
+};
+
+static const struct tegra_asoc_data tegra_rt5670_data = {
+	.mclk_rate = tegra_machine_mclk_rate_256,
+	.card = &snd_soc_tegra_rt5670,
+	.add_common_snd_ops = true,
+};
+
 /* RT5632 machine */
 
 SND_SOC_DAILINK_DEFS(rt5632_hifi,
@@ -1049,6 +1180,7 @@ static const struct of_device_id tegra_machine_of_match[] = {
 	{ .compatible = "nvidia,tegra-audio-wm8753", .data = &tegra_wm8753_data },
 	{ .compatible = "nvidia,tegra-audio-rt5677", .data = &tegra_rt5677_data },
 	{ .compatible = "nvidia,tegra-audio-rt5640", .data = &tegra_rt5640_data },
+	{ .compatible = "nvidia,tegra-audio-rt5670", .data = &tegra_rt5670_data },
 	{ .compatible = "nvidia,tegra-audio-alc5632", .data = &tegra_rt5632_data },
 	{ .compatible = "nvidia,tegra-audio-rt5631", .data = &tegra_rt5631_data },
 	{ .compatible = "nvidia,tegra-audio-cpcap", .data = &tegra_cpcap_data },

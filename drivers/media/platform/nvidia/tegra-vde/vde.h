@@ -60,6 +60,11 @@ struct tegra_video_frame {
 	dma_addr_t aux_addr;
 	u32 frame_num;
 	u32 flags;
+	u32 slot;
+	void *aux_vaddr;
+	size_t aux_size;
+	u32 top_poc;
+	u32 bottom_poc;
 	u32 luma_atoms_pitch;
 	u32 chroma_atoms_pitch;
 };
@@ -75,6 +80,9 @@ struct tegra_coded_fmt_desc {
 
 struct tegra_vde_soc {
 	bool supports_ref_pic_marking;
+	/* BSEV has its own clock gate and reset that must be managed */
+	bool has_bsev_clock;
+	bool has_second_frame_ptrs;
 	const struct tegra_coded_fmt_desc *coded_fmts;
 	u32 num_coded_fmts;
 };
@@ -88,11 +96,22 @@ struct tegra_vde_bo {
 	dma_addr_t dma_handle;
 	dma_addr_t dma_addr;
 	void *dma_cookie;
+	void *vaddr;
 	size_t size;
+	struct page **pages;	/* set for cached BOs (tegra_vde_alloc_bo_cached) */
+	unsigned int npages;
 };
 
 struct tegra_vde {
 	void __iomem *sxe;
+	u32 lldiag_sink;
+	unsigned int dbg_frames_nb;
+	unsigned int dbg_mbs;
+	u32 dbg_seq;
+	void *aux_ring;
+	size_t aux_ring_size;
+	struct dentry *aux_dentry;
+	struct debugfs_blob_wrapper aux_blob;
 	void __iomem *bsev;
 	void __iomem *mbe;
 	void __iomem *ppe;
@@ -101,23 +120,34 @@ struct tegra_vde {
 	void __iomem *ppb;
 	void __iomem *vdma;
 	void __iomem *frameid;
+	void __iomem *cbc;
 	struct device *dev;
-	struct mutex lock;
 	struct mutex map_lock;
 	struct list_head map_list;
 	struct reset_control *rst;
 	struct reset_control *rst_mc;
+	struct reset_control *rst_bsev;
 	struct tegra_pmc *pmc;
 	struct gen_pool *iram_pool;
 	struct completion decode_completion;
 	struct clk *clk;
+	struct clk *clk_bsev;
 	struct iommu_domain *domain;
 	struct iommu_group *group;
 	struct iova_domain iova;
 	struct iova *iova_resv_static_addresses;
 	struct iova *iova_resv_last_page;
+	struct iova *iova_resv_lists;
+	void *iram_dram;
+	phys_addr_t iram_dram_phys;
+	dma_addr_t iram_dram_dma;
+	u32 *iram_sram;
 	const struct tegra_vde_soc *soc;
 	struct tegra_vde_bo *secure_bo;
+	dma_addr_t a2_list_addr;
+	void *a2_list;
+	size_t a2_list_size;
+	struct tegra_vde_bo *c4_bo;
 	dma_addr_t bitstream_data_addr;
 	dma_addr_t iram_lists_addr;
 	u32 *iram;
@@ -134,12 +164,21 @@ int tegra_vde_alloc_bo(struct tegra_vde *vde,
 		       struct tegra_vde_bo **ret_bo,
 		       enum dma_data_direction dma_dir,
 		       size_t size);
+int tegra_vde_alloc_bo_kmap(struct tegra_vde *vde,
+			    struct tegra_vde_bo **ret_bo,
+			    enum dma_data_direction dma_dir,
+			    size_t size);
 void tegra_vde_free_bo(struct tegra_vde_bo *bo);
+int tegra_vde_alloc_bo_cached(struct tegra_vde *vde,
+			      struct tegra_vde_bo **ret_bo, size_t size);
+extern bool vde_detile;
+void tegra_vde_zero_bo(struct tegra_vde_bo *bo, size_t len);
 
 struct tegra_ctx_h264 {
 	const struct v4l2_ctrl_h264_decode_params *decode_params;
 	const struct v4l2_ctrl_h264_sps *sps;
 	const struct v4l2_ctrl_h264_pps *pps;
+	const struct v4l2_ctrl_h264_scaling_matrix *scaling;
 };
 
 struct tegra_ctx {
@@ -161,6 +200,9 @@ struct tegra_m2m_buffer {
 	dma_addr_t dma_addr[VB2_MAX_PLANES];
 	struct iova *iova[VB2_MAX_PLANES];
 	struct tegra_vde_bo *aux;
+	struct tegra_vde_bo *tiled;
+	/* exported capture dmabufs, for implicit sync before the detile */
+	struct dma_buf *exp[VB2_MAX_PLANES];
 	bool b_frame;
 };
 
@@ -183,6 +225,8 @@ void tegra_vde_set_bits(struct tegra_vde *vde, u32 mask, void __iomem *base,
 
 int tegra_vde_h264_decode_run(struct tegra_ctx *ctx);
 int tegra_vde_h264_decode_wait(struct tegra_ctx *ctx);
+void tegra_vde_h264_t124_defaults(void);
+void tegra_vde_v4l2_t124_defaults(void);
 
 int tegra_vde_iommu_init(struct tegra_vde *vde);
 void tegra_vde_iommu_deinit(struct tegra_vde *vde);

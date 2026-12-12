@@ -12,7 +12,10 @@
  * Copyright (C) 2019 Boris Brezillon <boris.brezillon@collabora.com>
  */
 
+#include <linux/dma-buf.h>
+#include <linux/dma-resv.h>
 #include <linux/err.h>
+#include <linux/scatterlist.h>
 #include <linux/slab.h>
 
 #include "vde.h"
@@ -21,6 +24,7 @@ static const struct v4l2_ctrl_config ctrl_cfgs[] = {
 	{	.id = V4L2_CID_STATELESS_H264_DECODE_PARAMS,	},
 	{	.id = V4L2_CID_STATELESS_H264_SPS,		},
 	{	.id = V4L2_CID_STATELESS_H264_PPS,		},
+	{	.id = V4L2_CID_STATELESS_H264_SCALING_MATRIX,	},
 	{
 		.id = V4L2_CID_STATELESS_H264_DECODE_MODE,
 		.min = V4L2_STATELESS_H264_DECODE_MODE_FRAME_BASED,
@@ -36,7 +40,9 @@ static const struct v4l2_ctrl_config ctrl_cfgs[] = {
 	{
 		.id = V4L2_CID_MPEG_VIDEO_H264_PROFILE,
 		.min = V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE,
-		.max = V4L2_MPEG_VIDEO_H264_PROFILE_MAIN,
+		.max = V4L2_MPEG_VIDEO_H264_PROFILE_HIGH,
+		.menu_skip_mask =
+			BIT(V4L2_MPEG_VIDEO_H264_PROFILE_EXTENDED),
 		.def = V4L2_MPEG_VIDEO_H264_PROFILE_MAIN,
 	},
 	{
@@ -62,6 +68,9 @@ static void tegra_set_control_data(struct tegra_ctx *ctx, void *data, u32 id)
 		break;
 	case V4L2_CID_STATELESS_H264_PPS:
 		ctx->h264.pps = data;
+		break;
+	case V4L2_CID_STATELESS_H264_SCALING_MATRIX:
+		ctx->h264.scaling = data;
 		break;
 	}
 }
@@ -127,6 +136,13 @@ static void __tegra_buf_cleanup(struct vb2_buffer *vb, unsigned int i)
 	struct tegra_ctx *ctx = vb2_get_drv_priv(vq);
 	struct tegra_m2m_buffer *tb = vb_to_tegra_buf(vb);
 
+	for (unsigned int p = 0; p < VB2_MAX_PLANES; p++) {
+		if (tb->exp[p]) {
+			dma_buf_put(tb->exp[p]);
+			tb->exp[p] = NULL;
+		}
+	}
+
 	while (i--) {
 		if (tb->a[i]) {
 			tegra_vde_dmabuf_cache_unmap(ctx->vde, tb->a[i], true);
@@ -143,7 +159,31 @@ static void __tegra_buf_cleanup(struct vb2_buffer *vb, unsigned int i)
 		tegra_vde_free_bo(tb->aux);
 		tb->aux = NULL;
 	}
+
+	if (tb->tiled) {
+		tegra_vde_free_bo(tb->tiled);
+		tb->tiled = NULL;
+	}
 }
+
+static unsigned int vde_auxmap;
+module_param_named(auxmap, vde_auxmap, uint, 0644);
+MODULE_PARM_DESC(auxmap, "research: allocate aux BOs with a kernel mapping (read-back)");
+
+static unsigned int vde_auxkb;
+module_param_named(auxkb, vde_auxkb, uint, 0644);
+MODULE_PARM_DESC(auxkb, "research: force aux BO size in KiB (0 = chroma plane size)");
+
+static bool vde_auxzero;
+module_param_named(auxzero, vde_auxzero, bool, 0644);
+MODULE_PARM_DESC(auxzero, "research: zero the aux BO at buffer init (uninitialized-aux test)");
+
+bool vde_detile;
+static unsigned int vde_shadowcache = 1;
+module_param_named(shadowcache, vde_shadowcache, uint, 0644);
+MODULE_PARM_DESC(shadowcache, "cacheable detile shadow buffers (1, default) or write-combine (0)");
+module_param_named(detile, vde_detile, bool, 0644);
+MODULE_PARM_DESC(detile, "research: decode into tiled shadow BOs and detile into linear capture buffers");
 
 static int tegra_buf_init(struct vb2_buffer *vb)
 {
@@ -156,15 +196,43 @@ static int tegra_buf_init(struct vb2_buffer *vb)
 	unsigned int i;
 	int err;
 
-	if (V4L2_TYPE_IS_CAPTURE(vq->type) && vb->num_planes > 1) {
+	if (V4L2_TYPE_IS_CAPTURE(vq->type) &&
+	    (vb->num_planes > 1 || vde_detile)) {
+		size_t asz = vde_auxkb ? (size_t)vde_auxkb * 1024 :
+			     vb->num_planes > 1 ? vb2_plane_size(vb, 1) :
+			     vb2_plane_size(vb, 0) / 3;
+
 		/*
 		 * Tegra decoder writes auxiliary data for I/P frames.
 		 * This data is needed for decoding of B frames.
 		 */
-		err = tegra_vde_alloc_bo(vde, &tb->aux, DMA_FROM_DEVICE,
-					 vb2_plane_size(vb, 1));
+		if (READ_ONCE(vde_auxmap))
+			err = tegra_vde_alloc_bo_kmap(vde, &tb->aux, DMA_FROM_DEVICE, asz);
+		else
+			err = tegra_vde_alloc_bo(vde, &tb->aux, DMA_FROM_DEVICE, asz);
 		if (err)
 			return err;
+
+		if (vde_auxzero)
+			tegra_vde_zero_bo(tb->aux, asz);
+
+		if (vde_detile) {
+			struct v4l2_pix_format_mplane *pix =
+				&ctx->decoded_fmt.fmt.pix_mp;
+			unsigned int aw = ALIGN(pix->width, 128);
+			size_t lsz = (size_t)aw * pix->height;
+			size_t csz = (size_t)(aw / 2) * (pix->height / 2);
+
+			if (READ_ONCE(vde_shadowcache))
+				err = tegra_vde_alloc_bo_cached(vde, &tb->tiled,
+								lsz + 2 * csz);
+			else
+				err = tegra_vde_alloc_bo_kmap(vde, &tb->tiled,
+							      DMA_BIDIRECTIONAL,
+							      lsz + 2 * csz);
+			if (err)
+				return err;
+		}
 	}
 
 	if (V4L2_TYPE_IS_OUTPUT(vq->type))
@@ -330,6 +398,34 @@ static const struct vb2_ops tegra_qops = {
 	.stop_streaming = tegra_stop_streaming,
 };
 
+static struct vb2_mem_ops tegra_vde_sg_capture_memops;
+
+static struct dma_buf *tegra_vde_get_dmabuf(struct vb2_buffer *vb,
+					    void *buf_priv,
+					    unsigned long flags)
+{
+	struct tegra_m2m_buffer *tb = vb_to_tegra_buf(vb);
+	struct dma_buf *dbuf;
+	unsigned int i;
+
+	dbuf = vb2_dma_sg_memops.get_dmabuf(vb, buf_priv, flags);
+	if (IS_ERR_OR_NULL(dbuf))
+		return dbuf;
+
+	for (i = 0; i < vb->num_planes; i++) {
+		if (vb->planes[i].mem_priv != buf_priv)
+			continue;
+
+		get_dma_buf(dbuf);
+		if (tb->exp[i])
+			dma_buf_put(tb->exp[i]);
+		tb->exp[i] = dbuf;
+		break;
+	}
+
+	return dbuf;
+}
+
 static int tegra_queue_init(void *priv,
 			    struct vb2_queue *src_vq,
 			    struct vb2_queue *dst_vq)
@@ -387,7 +483,13 @@ static int tegra_queue_init(void *priv,
 	dst_vq->io_modes = VB2_DMABUF | VB2_MMAP;
 	dst_vq->lock = &vde->v4l2_lock;
 	dst_vq->dma_attrs = dma_attrs;
-	dst_vq->mem_ops = mem_ops;
+	if (vde->domain) {
+		tegra_vde_sg_capture_memops = vb2_dma_sg_memops;
+		tegra_vde_sg_capture_memops.get_dmabuf = tegra_vde_get_dmabuf;
+		dst_vq->mem_ops = &tegra_vde_sg_capture_memops;
+	} else {
+		dst_vq->mem_ops = mem_ops;
+	}
 	dst_vq->ops = &tegra_qops;
 	dst_vq->drv_priv = ctx;
 	dst_vq->dev = vde->dev;
@@ -427,6 +529,14 @@ static void tegra_reset_coded_fmt(struct tegra_ctx *ctx)
 	f->fmt.pix_mp.height = ctx->coded_fmt_desc->frmsize.min_height;
 }
 
+static bool vde_big_planes;
+module_param_named(big_planes, vde_big_planes, bool, 0644);
+MODULE_PARM_DESC(big_planes, "research: align capture plane sizes to 128 KiB");
+
+static bool vde_pitch_align128;
+module_param_named(pitch_align128, vde_pitch_align128, bool, 0644);
+MODULE_PARM_DESC(pitch_align128, "research: use empirical 128-byte Y pitch alignment");
+
 static void tegra_fill_pixfmt_mp(struct v4l2_pix_format_mplane *pixfmt,
 				 u32 pixelformat, u32 width, u32 height)
 {
@@ -452,12 +562,41 @@ static void tegra_fill_pixfmt_mp(struct v4l2_pix_format_mplane *pixfmt,
 			 *
 			 * V4L requires Cb/Cr strides to be exactly half of the
 			 * Y stride, hence we're aligning Y to 16B x 2.
+			 * Empirical atom-layout OFF captures at width 320 use
+			 * Y/C pitches 384/192; opt in without changing defaults.
 			 */
 			plane = &pixfmt->plane_fmt[i];
-			plane->bytesperline = ALIGN(width, VDE_ATOM * 2) / hdiv;
+			plane->bytesperline =
+				ALIGN(width, (vde_detile || !vde_pitch_align128) ?
+				      VDE_ATOM * 2 : 128) / hdiv;
 			plane->sizeimage = plane->bytesperline * height / vdiv;
+			if (vde_detile)
+				plane->sizeimage =
+					ALIGN(width, 128) / hdiv * height / vdiv;
+			if (vde_big_planes)
+				plane->sizeimage = ALIGN(plane->sizeimage, 0x20000);
 		}
 
+		break;
+
+	case V4L2_PIX_FMT_NV12M:
+	case V4L2_PIX_FMT_NV12:
+		pixfmt->width = width;
+		pixfmt->height = height;
+		pixfmt->pixelformat = pixelformat;
+		pixfmt->num_planes = info->mem_planes;
+
+		/* Y and interleaved UV share one stride */
+		plane = &pixfmt->plane_fmt[0];
+		plane->bytesperline = ALIGN(width, VDE_ATOM * 2);
+		if (pixfmt->num_planes == 1) {
+			plane->sizeimage = plane->bytesperline * height * 3 / 2;
+		} else {
+			plane->sizeimage = plane->bytesperline * height;
+			pixfmt->plane_fmt[1].bytesperline = plane->bytesperline;
+			pixfmt->plane_fmt[1].sizeimage =
+				plane->bytesperline * height / 2;
+		}
 		break;
 	}
 }
@@ -465,6 +604,12 @@ static void tegra_fill_pixfmt_mp(struct v4l2_pix_format_mplane *pixfmt,
 static void tegra_reset_decoded_fmt(struct tegra_ctx *ctx)
 {
 	struct v4l2_format *f = &ctx->decoded_fmt;
+
+	if (!ctx->coded_fmt_desc->num_decoded_fmts) {
+		memset(f, 0, sizeof(*f));
+		f->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+		return;
+	}
 
 	tegra_reset_fmt(ctx, f, ctx->coded_fmt_desc->decoded_fmts[0]);
 	f->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
@@ -481,16 +626,222 @@ static void tegra_job_finish(struct tegra_ctx *ctx,
 					 result);
 }
 
+static void tegra_detile_plane(const u8 *tiled, u8 *linear,
+			       unsigned int width, unsigned int height,
+			       unsigned int tiled_stride,
+			       unsigned int linear_stride)
+{
+	unsigned int pitch_atoms = tiled_stride / VDE_ATOM;
+	unsigned int segments = DIV_ROUND_UP(width, VDE_ATOM);
+	unsigned int y, s;
+
+	for (y = 0; y < height; y++) {
+		for (s = 0; s < segments; s++) {
+			unsigned int a = ((y / 8) * (8 * pitch_atoms) +
+					  (s / 2) * 16 + 4 * ((y % 8) / 2) +
+					  2 * (s % 2) + (y % 2)) * 16;
+
+			memcpy(linear + (size_t)y * linear_stride + s * 16,
+			       tiled + a, 16);
+		}
+	}
+}
+
+/* detile Cb and Cr together, writing interleaved CbCr (NV12) */
+static void tegra_detile_uv(const u8 *tcb, const u8 *tcr, u8 *linear,
+			    unsigned int width, unsigned int height,
+			    unsigned int tiled_stride,
+			    unsigned int linear_stride)
+{
+	unsigned int pitch_atoms = tiled_stride / VDE_ATOM;
+	unsigned int segments = DIV_ROUND_UP(width, VDE_ATOM);
+	unsigned int y, s, k;
+
+	for (y = 0; y < height; y++) {
+		u8 *row = linear + (size_t)y * linear_stride;
+
+		for (s = 0; s < segments; s++) {
+			unsigned int a = ((y / 8) * (8 * pitch_atoms) +
+					  (s / 2) * 16 + 4 * ((y % 8) / 2) +
+					  2 * (s % 2) + (y % 2)) * 16;
+			const u8 *cb = tcb + a, *cr = tcr + a;
+			u8 *o = row + s * 32;
+
+			for (k = 0; k < 16; k++) {
+				o[2 * k] = cb[k];
+				o[2 * k + 1] = cr[k];
+			}
+		}
+	}
+}
+
+/* detile one plane into a vb2 sg plane without a long-lived vmap */
+static void tegra_detile_plane_sg(const u8 *tiled, struct sg_table *sgt,
+				  u8 *row, unsigned int width,
+				  unsigned int height,
+				  unsigned int tiled_stride,
+				  unsigned int linear_stride)
+{
+	unsigned int pitch_atoms = tiled_stride / VDE_ATOM;
+	unsigned int segments = DIV_ROUND_UP(width, VDE_ATOM);
+	struct sg_mapping_iter m;
+	unsigned int y, s;
+	size_t off = 0;
+
+	sg_miter_start(&m, sgt->sgl, sgt->orig_nents, SG_MITER_TO_SG);
+
+	for (y = 0; y < height; y++) {
+		size_t done = 0;
+
+		for (s = 0; s < segments; s++) {
+			unsigned int a = ((y / 8) * (8 * pitch_atoms) +
+					  (s / 2) * 16 + 4 * ((y % 8) / 2) +
+					  2 * (s % 2) + (y % 2)) * 16;
+
+			memcpy(row + s * 16, tiled + a, 16);
+		}
+
+		while (done < linear_stride) {
+			size_t n;
+
+			if (off == m.length) {
+				if (!sg_miter_next(&m))
+					goto out;
+				off = 0;
+			}
+
+			n = min(linear_stride - done, m.length - off);
+			memcpy(m.addr + off, row + done, n);
+			off += n;
+			done += n;
+		}
+	}
+out:
+	sg_miter_stop(&m);
+}
+
+static void tegra_detile_output(struct tegra_ctx *ctx)
+{
+	struct vb2_v4l2_buffer *dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
+	struct v4l2_pix_format_mplane *pix = &ctx->decoded_fmt.fmt.pix_mp;
+	struct tegra_m2m_buffer *tb;
+	unsigned int aw, cw, w, h, i;
+	u8 *src;
+
+	if (!vde_detile || !dst)
+		return;
+
+	tb = vb_to_tegra_buf(&dst->vb2_buf);
+	if (!tb->tiled || !tb->tiled->vaddr)
+		return;
+
+	w = pix->width;
+	h = pix->height;
+	aw = ALIGN(w, 128);
+	cw = aw / 2;
+	src = tb->tiled->vaddr;
+
+	/* implicit sync: the compositor GPU may still be sampling it */
+	for (i = 0; i < dst->vb2_buf.num_planes; i++) {
+		struct dma_buf *dbuf = tb->exp[i];
+		long t;
+
+		if (dst->vb2_buf.memory == VB2_MEMORY_DMABUF)
+			dbuf = dst->vb2_buf.planes[i].dbuf;
+		if (!dbuf)
+			continue;
+
+		t = dma_resv_wait_timeout(dbuf->resv, DMA_RESV_USAGE_READ,
+					  false, msecs_to_jiffies(200));
+		if (t <= 0)
+			dev_warn_ratelimited(ctx->vde->dev,
+					     "capture fence wait: %ld\n", t);
+	}
+
+	/* drop stale cache lines before reading what the VDE wrote */
+	if (tb->tiled->pages)
+		dma_sync_sgtable_for_cpu(ctx->vde->dev, &tb->tiled->sgt,
+					 DMA_BIDIRECTIONAL);
+
+	if (dst->vb2_buf.num_planes < 3) {
+		unsigned int lns = pix->plane_fmt[0].bytesperline;
+		size_t lsz = (size_t)aw * h, csz = (size_t)cw * (h / 2);
+		u8 *yp = vb2_plane_vaddr(&dst->vb2_buf, 0);
+		u8 *uvp = dst->vb2_buf.num_planes == 2 ?
+			   vb2_plane_vaddr(&dst->vb2_buf, 1) :
+			   (yp ? yp + (size_t)lns * h : NULL);
+
+		if (yp)
+			tegra_detile_plane(src, yp, w, h, aw, lns);
+		if (uvp)
+			tegra_detile_uv(src + lsz, src + lsz + csz, uvp,
+					w / 2, h / 2, cw, lns);
+		goto sync;
+	}
+
+	if (ctx->vde->domain && dst->vb2_buf.memory == VB2_MEMORY_MMAP) {
+		u8 *row = kzalloc(pix->plane_fmt[0].bytesperline, GFP_KERNEL);
+
+		if (!row)
+			return;
+
+		for (i = 0; i < 3; i++) {
+			struct sg_table *sgt =
+				vb2_dma_sg_plane_desc(&dst->vb2_buf, i);
+			size_t off = i == 0 ? 0 :
+				(i == 1 ? (size_t)aw * h :
+				 (size_t)aw * h + (size_t)cw * (h / 2));
+
+			if (sgt)
+				tegra_detile_plane_sg(src + off, sgt, row,
+						      i ? w / 2 : w,
+						      i ? h / 2 : h,
+						      i ? cw : aw,
+						      pix->plane_fmt[i].bytesperline);
+		}
+		kfree(row);
+		goto sync;
+	}
+
+	for (i = 0; i < 3; i++) {
+		u8 *dstp = vb2_plane_vaddr(&dst->vb2_buf, i);
+		unsigned int pw = i ? w / 2 : w;
+		unsigned int ph = i ? h / 2 : h;
+		unsigned int ts = i ? cw : aw;
+		unsigned int lns = pix->plane_fmt[i].bytesperline;
+		size_t off = i == 0 ? 0 :
+			(i == 1 ? (size_t)aw * h :
+			 (size_t)aw * h + (size_t)cw * (h / 2));
+
+		if (dstp)
+			tegra_detile_plane(src + off, dstp, pw, ph, ts, lns);
+	}
+
+sync:
+	if (ctx->vde->domain) {
+		for (i = 0; i < dst->vb2_buf.num_planes; i++) {
+			struct sg_table *sgt =
+				vb2_dma_sg_plane_desc(&dst->vb2_buf, i);
+
+			if (sgt)
+				dma_sync_sgtable_for_device(ctx->vde->dev, sgt,
+							    DMA_TO_DEVICE);
+		}
+	}
+}
+
 static void tegra_decode_complete(struct work_struct *work)
 {
 	struct tegra_ctx *ctx = container_of(work, struct tegra_ctx, work);
 	int err;
 
 	err = ctx->coded_fmt_desc->decode_wait(ctx);
-	if (err)
+	if (err) {
 		tegra_job_finish(ctx, VB2_BUF_STATE_ERROR);
-	else
+	} else {
+		tegra_detile_output(ctx);
 		tegra_job_finish(ctx, VB2_BUF_STATE_DONE);
+	}
 }
 
 static int tegra_querycap(struct file *file, void *priv,
@@ -811,6 +1162,11 @@ static int tegra_open(struct file *file)
 	struct tegra_ctx *ctx;
 	int err;
 
+	/* Some SoC entries do not implement a decoded output format yet. */
+	if (!vde->soc->num_coded_fmts ||
+	    !vde->soc->coded_fmts[0].num_decoded_fmts)
+		return -EOPNOTSUPP;
+
 	ctx = kzalloc_flex(*ctx, ctrls, ARRAY_SIZE(ctrl_cfgs));
 	if (!ctx)
 		return -ENOMEM;
@@ -915,6 +1271,12 @@ static const struct media_device_ops tegra_media_device_ops = {
 	.req_validate = tegra_request_validate,
 	.req_queue = v4l2_m2m_request_queue,
 };
+
+void tegra_vde_v4l2_t124_defaults(void)
+{
+	vde_detile = true;
+	vde_pitch_align128 = true;
+}
 
 int tegra_vde_v4l2_init(struct tegra_vde *vde)
 {

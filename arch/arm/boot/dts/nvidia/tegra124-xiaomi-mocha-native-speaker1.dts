@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: GPL-2.0
+#include "tegra124-xiaomi-mocha-native-audio1.dts"
+
+/* Enumeration only: no DAI link or DAPM speaker route is connected yet. */
+&gen1_i2c {
+	audio-codec@34 {
+		status = "okay";
+	};
+	audio-codec@37 {
+		status = "okay";
+	};
+};

@@ -1,0 +1,42 @@
+name: Mocha ARM
+on:
+  push:
+    branches: [main]
+    tags: ['mocha-ram-v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y gcc-arm-linux-gnueabihf libc6-dev-armhf-cross bc bison flex libssl-dev libelf-dev
+      - run: bash tools/mocha/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mocha-ram-test
+          path: |
+            dist/zImage
+            dist/tegra124-xiaomi-mocha-native-speaker3.dtb
+            dist/mocha.config
+            dist/commit.txt
+            dist/mocha-ram-test.img
+            dist/SHA256SUMS
+  draft:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/mocha-ram-v')
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: mocha-ram-test
+          path: dist
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --draft --prerelease --notes "RAM diagnostic only. Not a system image. Never flash."
+        env:
+          GH_TOKEN: ${{ github.token }}

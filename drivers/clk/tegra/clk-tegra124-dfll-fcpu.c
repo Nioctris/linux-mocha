@@ -649,6 +649,27 @@ static int get_alignment_from_regulator(struct device *dev,
 	align->offset_uv = regulator_list_voltage(reg, 0);
 	align->step_uv = regulator_get_linear_step(reg);
 
+	/*
+	 * Regulators described by linear ranges (e.g. Palmas SMPS) report no
+	 * single step, and selector 0 is often "off" (0 V). With step 0 every
+	 * CVB voltage rounds to 0 and gets clamped to the minimum, leaving the
+	 * DFLL with a one-entry LUT. Derive step and offset from two adjacent
+	 * selectors in the middle of the range instead.
+	 */
+	if (!align->step_uv) {
+		int n = regulator_count_voltages(reg);
+		int sel = n / 2;
+		int v0 = regulator_list_voltage(reg, sel);
+		int v1 = regulator_list_voltage(reg, sel + 1);
+
+		if (n > 2 && v0 > 0 && v1 > v0) {
+			align->step_uv = v1 - v0;
+			align->offset_uv = v0 - sel * align->step_uv;
+			dev_info(dev, "vdd-cpu alignment from selectors: %u uV step, %u uV offset\n",
+				 align->step_uv, align->offset_uv);
+		}
+	}
+
 	regulator_put(reg);
 
 	return 0;

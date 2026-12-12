@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: GPL-2.0
+/* BCM4354 LPO is Palmas CLK32KGAUDIO, shared with Wi-Fi power sequencing. */
+&palmas {
+    clk32kgaudio_pmic: palmas-clk32k@1 {
+        compatible = "ti,palmas-clk32kgaudio";
+        #clock-cells = <0>;
+    };
+};
+
+&uartc {
+    bluetooth {
+        clocks = <&clk32kgaudio_pmic>;
+        clock-names = "lpo";
+    };
+};
+
+&brcm_wifi_pwrseq {
+    clocks = <&clk32kgaudio_pmic>;
+    clock-names = "ext_clock";
+};

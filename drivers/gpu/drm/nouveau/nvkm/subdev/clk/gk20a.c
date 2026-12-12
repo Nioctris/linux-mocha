@@ -28,6 +28,7 @@
 
 #include <core/tegra.h>
 #include <subdev/timer.h>
+#include <linux/ktime.h>
 
 static const u8 _pl_to_div[] = {
 /* PL:   0, 1, 2, 3, 4, 5, 6,  7,  8,  9, 10, 11, 12, 13, 14 */
@@ -214,6 +215,11 @@ gk20a_pllg_slide(struct gk20a_clk *clk, u32 n)
 	struct nvkm_subdev *subdev = &clk->base.subdev;
 	struct nvkm_device *device = subdev->device;
 	struct gk20a_pll pll;
+	u32 old_n;
+	u32 ramp_last, ramp_after;
+	struct nvkm_timer_wait wait;
+	s64 taken = 0;
+	u64 cpu_start, cpu_elapsed;
 	int ret = 0;
 
 	/* get old coefficients */
@@ -221,6 +227,7 @@ gk20a_pllg_slide(struct gk20a_clk *clk, u32 n)
 	/* do nothing if NDIV is the same */
 	if (n == pll.n)
 		return 0;
+	old_n = pll.n;
 
 	/* pll slowdown mode */
 	nvkm_mask(device, GPCPLL_NDIV_SLOWDOWN,
@@ -239,10 +246,34 @@ gk20a_pllg_slide(struct gk20a_clk *clk, u32 n)
 		  BIT(GPCPLL_NDIV_SLOWDOWN_EN_DYNRAMP_SHIFT));
 
 	/* wait for ramping to complete */
-	if (nvkm_wait_usec(device, 500, GPC_BCAST_NDIV_SLOWDOWN_DEBUG,
-		GPC_BCAST_NDIV_SLOWDOWN_DEBUG_PLL_DYNRAMP_DONE_SYNCED_MASK,
-		GPC_BCAST_NDIV_SLOWDOWN_DEBUG_PLL_DYNRAMP_DONE_SYNCED_MASK) < 0)
+	/* Same PTIMER loop/limit; capture status before the timeout WARN delays it. */
+	cpu_start = ktime_get_ns();
+	nvkm_timer_wait_init(device, 500000, &wait);
+	do {
+		ramp_last = nvkm_rd32(device, GPC_BCAST_NDIV_SLOWDOWN_DEBUG);
+		if (ramp_last & GPC_BCAST_NDIV_SLOWDOWN_DEBUG_PLL_DYNRAMP_DONE_SYNCED_MASK)
+			break;
+	} while ((taken = nvkm_timer_wait_test(&wait)) >= 0);
+	if (taken < 0) {
+		ramp_after = nvkm_rd32(device, GPC_BCAST_NDIV_SLOWDOWN_DEBUG);
+		cpu_elapsed = ktime_get_ns() - cpu_start;
 		ret = -ETIMEDOUT;
+		nvkm_error(subdev,
+			   "mocha-pll-emmc2: prewarn last=%08x immediate=%08x cpu_ns=%llu gpu_ns=%llu reads=%d\n",
+			   ramp_last, ramp_after, cpu_elapsed,
+			   wait.time1 - wait.time0, wait.reads);
+		dev_WARN(device->dev, "timeout\n");
+		nvkm_error(subdev,
+			   "mocha-pll-emmc2: M=%u N=%u->%u PL=%u parent=%u coeff=%08x cfg=%08x cfg2=%08x cfg3=%08x slowdown=%08x debug=%08x out=%08x\n",
+			   pll.m, old_n, n, pll.pl, clk->parent_rate,
+			   nvkm_rd32(device, GPCPLL_COEFF),
+			   nvkm_rd32(device, GPCPLL_CFG),
+			   nvkm_rd32(device, GPCPLL_CFG2),
+			   nvkm_rd32(device, GPCPLL_CFG3),
+			   nvkm_rd32(device, GPCPLL_NDIV_SLOWDOWN),
+			   nvkm_rd32(device, GPC_BCAST_NDIV_SLOWDOWN_DEBUG),
+			   nvkm_rd32(device, GPC2CLK_OUT));
+	}
 
 	/* exit slowdown mode */
 	nvkm_mask(device, GPCPLL_NDIV_SLOWDOWN,

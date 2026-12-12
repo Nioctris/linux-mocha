@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: GPL-2.0
+/* DSI LP clock experiment from Pisces-Moze/mocha-moze-linux. */
+#include "tegra124-xiaomi-mocha-native.dts"
+
+&dsia {
+    assigned-clocks = <&tegra_car TEGRA124_CLK_DSIALP>;
+    assigned-clock-parents = <&tegra_car TEGRA124_CLK_CLK_M>;
+    assigned-clock-rates = <12000000>;
+};
+
+&dsib {
+    assigned-clocks = <&tegra_car TEGRA124_CLK_DSIBLP>;
+    assigned-clock-parents = <&tegra_car TEGRA124_CLK_CLK_M>;
+    assigned-clock-rates = <12000000>;
+};

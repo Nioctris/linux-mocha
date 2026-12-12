@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: GPL-2.0
+#include "tegra124-xiaomi-mocha-native-speaker2.dts"
+
+/* VDE manages its BSEV clock itself (EVID-0158): no clk_ignore_unused */
+/ {
+	chosen {
+		bootargs = "console=tty0 loglevel=7 pd_ignore_unused fw_devlink.sync_state=timeout rdinit=/init drm.debug=0x0 log_buf_len=4M consoleblank=0 mocha.native=6";
+	};
+};
+
+/* Tegra supplies AIF1 clocks/data; only the return data pin is an input. */
+&state_default {
+	cdc-din {
+		nvidia,pins = "dap1_din_pn1";
+	};
+	cdc-dout {
+		nvidia,tristate = <TEGRA_PIN_DISABLE>;
+	};
+	mocha-aif1-clocks {
+		nvidia,pins = "dap1_fs_pn0", "dap1_sclk_pn3";
+		nvidia,function = "i2s0";
+		nvidia,pull = <TEGRA_PIN_PULL_NONE>;
+		nvidia,tristate = <TEGRA_PIN_DISABLE>;
+		nvidia,enable-input = <TEGRA_PIN_DISABLE>;
+	};
+};

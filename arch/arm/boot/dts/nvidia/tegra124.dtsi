@@ -21,6 +21,19 @@
 		reg = <0x0 0x80000000 0x0 0x0>;
 	};
 
+	sram@40000000 {
+		compatible = "mmio-sram";
+		reg = <0x0 0x40000000 0x0 0x40000>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges = <0x0 0x0 0x40000000 0x40000>;
+
+		vde_pool: sram@400 {
+			reg = <0x400 0x3fc00>;
+			pool;
+		};
+	};
+
 	pcie@1003000 {
 		compatible = "nvidia,tegra124-pcie";
 		device_type = "pci";
@@ -752,6 +765,42 @@
 		#iommu-cells = <1>;
 		#reset-cells = <1>;
 		#interconnect-cells = <1>;
+	};
+
+	video-codec@60030000 {
+		compatible = "nvidia,tegra124-vde";
+		reg = <0x0 0x60030000 0x0 0x1000>, /* SXE */
+		      <0x0 0x60031000 0x0 0x1000>, /* BSEV */
+		      <0x0 0x60032000 0x0 0x0100>, /* MBE */
+		      <0x0 0x60032200 0x0 0x0100>, /* PPE */
+		      <0x0 0x60032400 0x0 0x0100>, /* MCE */
+		      <0x0 0x60032600 0x0 0x0100>, /* TFE */
+		      <0x0 0x60032800 0x0 0x0100>, /* PPB */
+		      <0x0 0x60032a00 0x0 0x0100>, /* VDMA */
+		      <0x0 0x60033800 0x0 0x0800>, /* FRAMEID */
+		      <0x0 0x60032e00 0x0 0x0100>; /* CBC */
+		reg-names = "sxe", "bsev", "mbe", "ppe", "mce",
+			    "tfe", "ppb", "vdma", "frameid", "cbc";
+		iram = <&vde_pool>;
+
+		interrupts = <GIC_SPI  9 IRQ_TYPE_LEVEL_HIGH>, /* sync token */
+			     <GIC_SPI 10 IRQ_TYPE_LEVEL_HIGH>, /* BSE-V */
+			     <GIC_SPI 12 IRQ_TYPE_LEVEL_HIGH>; /* SXE */
+		interrupt-names = "sync-token", "bsev", "sxe";
+
+		clocks = <&tegra_car TEGRA124_CLK_VDE>,
+			 <&tegra_car TEGRA124_CLK_BSEV>;
+		clock-names = "vde", "bsev";
+		assigned-clocks = <&tegra_car TEGRA124_CLK_PLL_C2>,
+				  <&tegra_car TEGRA124_CLK_VDE>;
+		assigned-clock-parents = <0>,
+					 <&tegra_car TEGRA124_CLK_PLL_C2>;
+		assigned-clock-rates = <960000000>, <480000000>;
+		resets = <&tegra_car TEGRA124_CLK_VDE>,
+			 <&mc TEGRA124_MC_RESET_VDE>,
+			 <&tegra_car TEGRA124_CLK_BSEV>;
+		reset-names = "vde", "mc", "bsev";
+		iommus = <&mc TEGRA_SWGROUP_VDE>;
 	};
 
 	emc: external-memory-controller@7001b000 {

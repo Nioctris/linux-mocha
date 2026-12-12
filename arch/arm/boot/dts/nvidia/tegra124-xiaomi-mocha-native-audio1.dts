@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: GPL-2.0
+#include "tegra124-xiaomi-mocha-native-lp-gpu.dts"
+&gpio {
+	codec-enable-hog {
+		gpio-hog;
+		gpios = <TEGRA_GPIO(X, 5) GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "rt5671-enable";
+	};
+};
+
+/ {
+	vdd_1v2_codec_ldo: regulator-codec-ldoen {
+		compatible = "regulator-fixed";
+		regulator-name = "ldoen";
+		regulator-min-microvolt = <1200000>;
+		regulator-max-microvolt = <1200000>;
+		gpio = <&palmas_gpio 6 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-always-on;
+		vin-supply = <&vdd_1v8_vio>;
+	};
+};
+
+/*
+ * HIFI codec RT5671 on I2S0 (DAP1), headphones first. Values from the stock
+ * DT: in2_diff=1, hp-mute on PX1. MCLK leaves on DAP_MCLK1, which upstream
+ * muxes to rsvd3; stock uses extperiph1 (CLK_OUT_1). Jack detect (stock
+ * jd_mode=2, PW2) and microphones are not wired yet.
+ */
+&gen1_i2c {
+	audio-codec@34 {
+		status = "disabled";
+	};
+
+	audio-codec@37 {
+		status = "disabled";
+	};
+
+	rt5671: audio-codec@1c {
+		compatible = "realtek,rt5671";
+		reg = <0x1c>;
+		realtek,in2-differential;
+		#sound-dai-cells = <0>;
+	};
+};
+
+&state_default {
+	cdc-mclk1 {
+		nvidia,function = "extperiph1";
+	};
+};
+
+/ {
+	sound {
+		compatible = "nvidia,tegra-audio-rt5670";
+		nvidia,model = "Xiaomi Mi Pad RT5671";
+
+		nvidia,audio-routing =
+			"Headphones", "HPOL",
+			"Headphones", "HPOR";
+
+		nvidia,i2s-controller = <&tegra_i2s0>;
+		nvidia,audio-codec = <&rt5671>;
+
+		nvidia,hp-mute-gpios = <&gpio TEGRA_GPIO(X, 1) GPIO_ACTIVE_HIGH>;
+
+		clocks = <&tegra_car TEGRA124_CLK_PLL_A>,
+			 <&tegra_car TEGRA124_CLK_PLL_A_OUT0>,
+			 <&tegra_pmc TEGRA_PMC_CLK_OUT_1>;
+		clock-names = "pll_a", "pll_a_out0", "mclk";
+
+		assigned-clocks = <&tegra_car TEGRA124_CLK_EXTERN1>,
+				  <&tegra_pmc TEGRA_PMC_CLK_OUT_1>;
+		assigned-clock-parents = <&tegra_car TEGRA124_CLK_PLL_A_OUT0>,
+					 <&tegra_car TEGRA124_CLK_EXTERN1>;
+	};
+};

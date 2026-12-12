@@ -13,6 +13,7 @@ dtb-$(CONFIG_ARCH_TEGRA_124_SOC) += \
 	tegra124-nyan-blaze.dtb \
 	tegra124-venice2.dtb \
 	tegra124-xiaomi-mocha.dtb
+dtb-$(CONFIG_ARCH_TEGRA_124_SOC) += tegra124-xiaomi-mocha-firstboot.dtb
 dtb-$(CONFIG_ARCH_TEGRA_2x_SOC) += \
 	tegra20-acer-a500-picasso.dtb \
 	tegra20-asus-sl101.dtb \

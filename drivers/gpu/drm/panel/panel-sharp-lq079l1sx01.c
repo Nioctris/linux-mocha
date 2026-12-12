@@ -58,6 +58,7 @@ static int sharp_panel_prepare(struct drm_panel *panel)
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = NULL };
 	int ret;
 
+	dev_info(dev, "native1: panel prepare begin\n");
 	ret = regulator_bulk_enable(ARRAY_SIZE(sharp_supplies), sharp->supplies);
 	if (ret) {
 		dev_err(dev, "error enabling regulators (%d)\n", ret);
@@ -83,6 +84,7 @@ static int sharp_panel_prepare(struct drm_panel *panel)
 
 	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, MIPI_DCS_SET_DISPLAY_ON);
 
+	dev_info(dev, "native1: panel prepare DCS result %d\n", dsi_ctx.accum_err);
 	return 0;
 }
 
@@ -112,8 +114,8 @@ static const struct drm_display_mode default_mode = {
 	.htotal = 1536 + 136 + 28 + 28,
 	.vdisplay = 2048,
 	.vsync_start = 2048 + 14,
-	.vsync_end = 2048 + 14 + 8,
-	.vtotal = 2048 + 14 + 8 + 2,
+	.vsync_end = 2048 + 14 + 2,
+	.vtotal = 2048 + 14 + 2 + 8,
 	.width_mm = 120,
 	.height_mm = 160,
 	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,

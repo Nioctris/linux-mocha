@@ -5,10 +5,12 @@
  * Copyright (C) 2011,2012 NVIDIA Corporation.
  */
 
+#include <linux/arm-smccc.h>
 #include <linux/bitops.h>
 #include <linux/cpumask.h>
 #include <linux/init.h>
 #include <linux/io.h>
+#include <linux/of.h>
 
 #include <linux/firmware/trusted_foundations.h>
 
@@ -53,6 +55,33 @@ static void __init tegra_cpu_reset_handler_set(const u32 reset_address)
 	wmb();
 }
 
+/*
+ * NVIDIA TLK (the secure OS on Android-era Tegra124 devices) locks
+ * EVP_CPU_RESET_VECTOR. Ask it to install the reset handler instead,
+ * the same SIP call the vendor kernels use.
+ */
+#define TLK_SMC_SET_CPU_RESET_VECTOR	0x82000001
+
+static int __init tegra_tlk_set_cpu_boot_addr(u32 addr)
+{
+	struct device_node *np;
+	struct arm_smccc_res res;
+
+	np = of_find_compatible_node(NULL, NULL, "nvidia,tlk");
+	if (!np || !of_device_is_available(np)) {
+		of_node_put(np);
+		return -ENOSYS;
+	}
+	of_node_put(np);
+
+	arm_smccc_smc(TLK_SMC_SET_CPU_RESET_VECTOR, addr, 0, 0, 0, 0, 0, 0,
+		      &res);
+	pr_info("TLK: CPU reset vector %#x, status %ld\n", addr, (long)res.a0);
+
+	/* fall back to the EVP write if TLK refuses */
+	return res.a0 ? -ENOSYS : 0;
+}
+
 static void __init tegra_cpu_reset_handler_enable(void)
 {
 	void __iomem *iram_base = IO_ADDRESS(TEGRA_IRAM_RESET_BASE);
@@ -66,7 +95,9 @@ static void __init tegra_cpu_reset_handler_enable(void)
 	memcpy_toio(iram_base, (void *)__tegra_cpu_reset_handler_start,
 			tegra_cpu_reset_handler_size);
 
-	err = call_firmware_op(set_cpu_boot_addr, 0, reset_address);
+	err = tegra_tlk_set_cpu_boot_addr(reset_address);
+	if (err == -ENOSYS)
+		err = call_firmware_op(set_cpu_boot_addr, 0, reset_address);
 	switch (err) {
 	case -ENOSYS:
 		tegra_cpu_reset_handler_set(reset_address);

@@ -235,6 +235,8 @@ nouveau_bo_alloc(struct nouveau_cli *cli, u64 *size, int *align, u32 domain,
 	 * mapping, but is what NOUVEAU_GEM_DOMAIN_COHERENT gets translated
 	 * into in nouveau_gem_new().
 	 */
+	nvbo->cpu_mappable = !!(domain & NOUVEAU_GEM_DOMAIN_MAPPABLE);
+
 	if (domain & NOUVEAU_GEM_DOMAIN_COHERENT) {
 		/* Determine if we can get a cache-coherent map, forcing
 		 * uncached mapping if we can't.
@@ -705,6 +707,13 @@ nouveau_bo_sync_for_device(struct nouveau_bo *nvbo)
 
 	/* Don't waste time looping if the object is coherent */
 	if (nvbo->force_coherent)
+		return;
+
+	/* A BO the CPU cannot map cannot have been written by it: nothing to
+	 * push.  CPU-mappable BOs keep the full clean (userspace may write them
+	 * through GEM mmap, bypassing nouveau_bo_sync_for_cpu - EVID-0201).
+	 */
+	if (!nvbo->cpu_mappable)
 		return;
 
 	i = 0;

@@ -132,6 +132,7 @@ struct cec_notifier;
 struct tegra_output {
 	struct device_node *of_node;
 	struct device *dev;
+	bool panel_from_dsi;
 
 	struct drm_bridge *bridge;
 	struct drm_panel *panel;

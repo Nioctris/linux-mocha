@@ -494,6 +494,8 @@ static struct tegra_bo *tegra_bo_import(struct drm_device *drm,
 
 	get_dma_buf(buf);
 	bo->dma_buf = buf;
+	/* Imported buffers must retain the exporter's implicit fences. */
+	bo->gem.resv = buf->resv;
 
 	return bo;
 

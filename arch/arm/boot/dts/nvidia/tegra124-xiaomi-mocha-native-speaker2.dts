@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: GPL-2.0
+#include "tegra124-xiaomi-mocha-native-speaker1.dts"
+
+&gen1_i2c {
+	mocha_amp_r: audio-codec@34 {};
+	mocha_amp_l: audio-codec@37 {};
+};
+
+/ {
+	sound {
+		mocha,speaker-codecs = <&mocha_amp_r>, <&mocha_amp_l>;
+		nvidia,audio-routing =
+			"Headphones", "HPOL",
+			"Headphones", "HPOR",
+			"Speaker Left", "Speaker Left OUT",
+			"Speaker Right", "Speaker Right OUT";
+	};
+};

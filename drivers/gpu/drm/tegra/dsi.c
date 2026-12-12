@@ -1618,6 +1618,7 @@ static int tegra_dsi_probe(struct platform_device *pdev)
 	if (err < 0)
 		return err;
 
+	dsi->output.panel_from_dsi = true;
 	err = tegra_output_probe(&dsi->output);
 	if (err < 0)
 		return err;

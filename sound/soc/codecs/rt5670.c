@@ -15,6 +15,7 @@
 #include <linux/i2c.h>
 #include <linux/platform_device.h>
 #include <linux/acpi.h>
+#include <linux/property.h>
 #include <linux/spi/spi.h>
 #include <linux/dmi.h>
 #include <sound/core.h>
@@ -3060,6 +3061,51 @@ const char *rt5670_components(void)
 }
 EXPORT_SYMBOL_GPL(rt5670_components);
 
+/*
+ * Non-ACPI boards (e.g. Tegra124 Xiaomi Mi Pad) describe the codec wiring
+ * in the device tree instead of DMI quirk tables.
+ */
+static unsigned long rt5670_quirk_from_fw(struct device *dev)
+{
+	unsigned long quirk = 0;
+	u32 val;
+
+	if (device_property_read_bool(dev, "realtek,gpio1-is-irq"))
+		quirk |= RT5670_GPIO1_IS_IRQ;
+	if (device_property_read_bool(dev, "realtek,gpio1-is-ext-spk-en"))
+		quirk |= RT5670_GPIO1_IS_EXT_SPK_EN;
+	if (device_property_read_bool(dev, "realtek,in2-differential"))
+		quirk |= RT5670_IN2_DIFF;
+
+	if (!device_property_read_u32(dev, "realtek,dmic1-data-pin", &val)) {
+		quirk |= RT5670_DMIC_EN;
+		switch (val) {
+		case 1: quirk |= RT5670_DMIC1_IN2P; break;
+		case 2: quirk |= RT5670_DMIC1_GPIO6; break;
+		case 3: quirk |= RT5670_DMIC1_GPIO7; break;
+		}
+	}
+	if (!device_property_read_u32(dev, "realtek,dmic2-data-pin", &val)) {
+		quirk |= RT5670_DMIC_EN;
+		switch (val) {
+		case 1: quirk |= RT5670_DMIC2_INR; break;
+		case 2: quirk |= RT5670_DMIC2_GPIO8; break;
+		}
+	}
+	if (device_property_read_bool(dev, "realtek,dmic3-gpio5"))
+		quirk |= RT5670_DMIC_EN | RT5670_DMIC3_GPIO5;
+
+	if (!device_property_read_u32(dev, "realtek,jd-mode", &val)) {
+		switch (val) {
+		case 1: quirk |= RT5670_JD_MODE1; break;
+		case 2: quirk |= RT5670_JD_MODE2; break;
+		case 3: quirk |= RT5670_JD_MODE3; break;
+		}
+	}
+
+	return quirk;
+}
+
 static int rt5670_i2c_probe(struct i2c_client *i2c)
 {
 	struct rt5670_priv *rt5670;
@@ -3075,6 +3121,8 @@ static int rt5670_i2c_probe(struct i2c_client *i2c)
 	i2c_set_clientdata(i2c, rt5670);
 
 	dmi_check_system(dmi_platform_intel_quirks);
+	if (!rt5670_quirk)
+		rt5670_quirk = rt5670_quirk_from_fw(&i2c->dev);
 	if (quirk_override) {
 		dev_info(&i2c->dev, "Overriding quirk 0x%x => 0x%x\n",
 			 (unsigned int)rt5670_quirk, quirk_override);
@@ -3338,10 +3386,19 @@ static void rt5670_i2c_remove(struct i2c_client *i2c)
 	pm_runtime_disable(&i2c->dev);
 }
 
+static const struct of_device_id rt5670_of_match[] = {
+	{ .compatible = "realtek,rt5670" },
+	{ .compatible = "realtek,rt5671" },
+	{ .compatible = "realtek,rt5672" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, rt5670_of_match);
+
 static struct i2c_driver rt5670_i2c_driver = {
 	.driver = {
 		.name = "rt5670",
 		.acpi_match_table = ACPI_PTR(rt5670_acpi_match),
+		.of_match_table = rt5670_of_match,
 	},
 	.probe    = rt5670_i2c_probe,
 	.remove   = rt5670_i2c_remove,
